@@ -5,6 +5,8 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
     defaults:
       run:
         working-directory: gorilla-parkour
@@ -41,6 +43,15 @@ jobs:
         run: |
           sed -i 's#<activity#<activity android:screenOrientation="sensorLandscape"#' android/app/src/main/AndroidManifest.xml
           sed -i 's#<style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">#&\n        <item name="android:windowFullscreen">true</item>#' android/app/src/main/res/values/styles.xml
+      - name: Store version and microphone
+        run: |
+          # versionCode обязан расти с каждой версией (для RuStore), поэтому берём номер запуска + 1000
+          VC=$((1000 + ${{ github.run_number }}))
+          sed -i -E "s/versionCode [0-9]+/versionCode $VC/; s/versionName \"[^\"]*\"/versionName \"2.6.${{ github.run_number }}\"/" android/app/build.gradle
+          grep -nE "versionCode|versionName" android/app/build.gradle
+          # микрофон нужен для голосового чата
+          sed -i 's#<application#<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application#' android/app/src/main/AndroidManifest.xml
+          grep -n "uses-permission" android/app/src/main/AndroidManifest.xml
       - run: npx cap sync android
       - name: Build debug APK
         working-directory: gorilla-parkour/android
@@ -56,3 +67,29 @@ jobs:
         with:
           name: gorilla-parkour-apk
           path: gorilla-parkour/android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Build release APK
+        if: env.KS_B64 != ''
+        working-directory: gorilla-parkour/android
+        run: |
+          for i in 1 2 3 4; do
+            ./gradlew assembleRelease --no-daemon && exit 0
+            echo "Попытка $i не удалась, жду 30 секунд..."
+            sleep 30
+          done
+          exit 1
+      - name: Sign release APK
+        if: env.KS_B64 != ''
+        working-directory: gorilla-parkour/android/app/build/outputs/apk/release
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 app-release-unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.keystore" --ks-key-alias gorilla --ks-pass env:KS_PASS --key-pass env:KS_PASS --out gorilla-parkour-release.apk aligned.apk
+          "$BT/apksigner" verify --print-certs gorilla-parkour-release.apk | head -3
+      - uses: actions/upload-artifact@v4
+        if: env.KS_B64 != ''
+        with:
+          name: gorilla-parkour-release-rustore
+          path: gorilla-parkour/android/app/build/outputs/apk/release/gorilla-parkour-release.apk
